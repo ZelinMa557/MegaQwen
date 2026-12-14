@@ -1,0 +1,18 @@
+{
+  "1": {
+    "class_type": "MegaQwenT2I",
+    "inputs": {
+      "prompt": "A calico cat sitting on a sunlit wooden windowsill, soft morning light",
+      "width": 1024,
+      "height": 1024,
+      "steps": 8,
+      "seed": 0,
+      "server_url": "http://127.0.0.1:8189",
+      "poll_interval": 0.3
+    }
+  },
+  "2": {
+    "class_type": "PreviewImage",
+    "inputs": {"images": ["1", 0]}
+  }
+}

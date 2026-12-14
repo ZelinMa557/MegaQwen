@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "megaqwen"
+version = "0.1.0"
+description = "W8A8 int8 inference for Qwen-Image-2.1 on Apple Silicon with MLX"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+  "mlx>=0.32.4,<0.33",
+  "numpy>=2.0",
+  "pillow>=10",
+  "safetensors>=0.6",
+  "tokenizers>=0.20",
+  "transformers>=5.0",
+  "huggingface_hub>=0.34",
+]
+
+[project.optional-dependencies]
+text = ["mlx-vlm>=0.4"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+megaqwen = "megaqwen.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["megaqwen*"]
+
+[tool.setuptools.package-data]
+megaqwen = ["kernels/metal/*.metal"]

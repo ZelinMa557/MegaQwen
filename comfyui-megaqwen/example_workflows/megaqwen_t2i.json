@@ -1,0 +1,51 @@
+{
+  "id": "megaqwen-t2i-minimal",
+  "revision": 0,
+  "last_node_id": 2,
+  "last_link_id": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MegaQwenT2I",
+      "pos": [40, 120],
+      "size": [420, 320],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {"name": "IMAGE", "type": "IMAGE", "links": [1], "slot_index": 0}
+      ],
+      "properties": {"Node name for S&R": "MegaQwenT2I"},
+      "widgets_values": [
+        "A calico cat sitting on a sunlit wooden windowsill, soft morning light",
+        1024,
+        1024,
+        8,
+        0,
+        "fixed",
+        "http://127.0.0.1:8189",
+        0.3
+      ]
+    },
+    {
+      "id": 2,
+      "type": "PreviewImage",
+      "pos": [520, 120],
+      "size": [320, 320],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {"name": "images", "type": "IMAGE", "link": 1}
+      ],
+      "outputs": [],
+      "properties": {"Node name for S&R": "PreviewImage"}
+    }
+  ],
+  "links": [[1, 1, 0, 2, 0, "IMAGE"]],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}
