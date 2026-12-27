@@ -12,8 +12,10 @@ from pathlib import Path
 
 import mlx.core as mx
 
+from ._mpp import MPP_COMPAT
+
 _METAL = Path(__file__).with_name("metal")
-_HEADER = _METAL / "sage_attention_header.metal"
+_HEADER = MPP_COMPAT + (_METAL / "sage_attention_header.metal").read_text()
 _CACHE = {}
 _LHD_CACHE = {}
 BQ = 16
@@ -29,7 +31,7 @@ def _kernel(lq: int, lkv: int, lqp: int, lkp: int, causal: bool, sgs: int, q_off
             src = src.replace(name, str(value))
         src = src.replace("__CAUSAL__", "true" if causal else "false")
         src = src.replace("__QOFF__", str(q_offset))
-        header = _HEADER.read_text().replace(
+        header = _HEADER.replace(
             "constant constexpr int SGS = 16;", f"constant constexpr int SGS = {sgs};")
         _CACHE[key] = mx.fast.metal_kernel(
             name=f"megaqwen_sage_attn_{lq}_{lkv}_{lqp}_{lkp}_{int(causal)}_s{sgs}_o{q_offset}",
@@ -109,21 +111,55 @@ def sage_attention(q: mx.array, k: mx.array, v: mx.array, sq: mx.array,
     )[0]
 
 
+Segments = list[tuple[int, int, int]]
+
+
+def segment_ends(segments: Segments) -> mx.array:
+    """Build one linear-size visibility mask per prefill, shared by all layers."""
+    ends = []
+    for start, end, image_id in segments:
+        if start != len(ends) or end < start:
+            raise ValueError("segments must cover consecutive query rows")
+        ends.extend(range(start + 1, end + 1) if image_id < 0 else [end] * (end - start))
+    return mx.array(ends, dtype=mx.int32)
+
+
+def sage_segmented(q, sq, k, sk, v, segments: Segments):
+    """Original per-segment dispatch, also the reference for masked prefill."""
+    pieces = []
+    for start, end, image_id in segments:
+        if start == end:
+            continue
+        blocks = (end + BKV - 1) // BKV
+        stop = blocks * BKV
+        pieces.append(sage_attention_q8_lhd(
+            q[start:end], sq[start:end], k[:stop], sk[:blocks], v[:stop],
+            causal=image_id < 0, q_offset=start, k_len=end))
+    return mx.concatenate(pieces)
+
+
 def _kernel_lhd(lq: int, lkv: int, lkp: int, h: int, causal: bool,
-                sgs: int, q_offset: int):
+                sgs: int, q_offset: int, prefix: int = 0, row_ends: bool = False):
     """Kernel specialization for the strided [L,H,D] cache layout."""
-    key = (lq, lkv, lkp, h, causal, sgs, q_offset)
+    key = (lq, lkv, lkp, h, causal, sgs, q_offset, prefix, row_ends)
     if key not in _LHD_CACHE:
         src = (_METAL / "sage_attention_lhd.metal").read_text()
         for name, value in (("__LQ__", lq), ("__LKV__", lkv), ("__LKP__", lkp),
                             ("__H__", h), ("__QOFF__", q_offset)):
             src = src.replace(name, str(value))
         src = src.replace("__CAUSAL__", "true" if causal else "false")
-        header = _HEADER.read_text().replace(
+        header = _HEADER.replace(
             "constant constexpr int SGS = 16;", f"constant constexpr int SGS = {sgs};")
+        header += f"\n#define MQ_PREFIX {prefix}\n#define MQ_ROW_ENDS {int(row_ends)}\n"
+        inputs = ["Q", "K", "V", "SQ", "SK", "SCALE"]
+        if prefix:
+            inputs.extend(["PK", "PSK", "PV"])
+        if row_ends:
+            inputs.append("ENDS")
         _LHD_CACHE[key] = mx.fast.metal_kernel(
-            name=f"megaqwen_sage_lhd_{lq}_{lkv}_{lkp}_{h}_{int(causal)}_s{sgs}_o{q_offset}",
-            input_names=["Q", "K", "V", "SQ", "SK", "SCALE"],
+            name=f"megaqwen_sage_lhd_{lq}_{lkv}_{lkp}_{h}_{int(causal)}_s{sgs}_o{q_offset}"
+                 f"_p{prefix}_r{int(row_ends)}",
+            input_names=inputs,
             output_names=["O"], header=header, source=src)
     return _LHD_CACHE[key]
 
@@ -132,7 +168,9 @@ def sage_attention_q8_lhd(qi: mx.array, sq: mx.array, ki: mx.array,
                           sk: mx.array, v: mx.array, *, causal: bool = False,
                           q_offset: int = 0, k_len: int | None = None,
                           scale: float | None = None,
-                          sgs: int | None = None) -> mx.array:
+                          sgs: int | None = None,
+                          prefix: tuple[mx.array, mx.array, mx.array] | None = None,
+                          row_ends: mx.array | None = None) -> mx.array:
     """``softmax(dequant(Q) @ dequant(K)^T * scale) @ V`` on cache layout.
 
     All operands keep the production ``[L,H,D]`` / ``[L,H]`` /
@@ -142,6 +180,9 @@ def sage_attention_q8_lhd(qi: mx.array, sq: mx.array, ki: mx.array,
 
     qi: int8 [Lq,H,D]; sq: f32 [Lq,H]; ki: int8 [Lk,H,D];
     sk: f32 [ceil(Lk/64),H] (compact); v: f16 [Lk,H,D]
+    For split decode, prefix=(K, SK, V) contains only complete 64-row
+    blocks. k_len counts both parts. For prefill, row_ends holds the
+    nondecreasing exclusive end of visible keys for each query.
     """
     if qi.ndim != 3 or ki.ndim != 3 or v.ndim != 3:
         raise ValueError("expected 3-D [L,H,D] q/k/v")
@@ -154,13 +195,33 @@ def sage_attention_q8_lhd(qi: mx.array, sq: mx.array, ki: mx.array,
         raise ValueError(f"sage_attention requires head_dim=128, got {D}")
     if sq.shape != (Lq, H) or sq.dtype != mx.float32:
         raise ValueError(f"bad q scales: {sq.shape} {sq.dtype}")
-    Lkv = ki.shape[0] if k_len is None else int(k_len)
+    extra = []
+    split = 0
+    if prefix is not None:
+        pk, ps, pv = prefix
+        split = pk.shape[0]
+        if (causal or row_ends is not None or not split or split % BKV
+                or pk.shape != (split, H, D) or pv.shape != pk.shape
+                or ps.shape != (split // BKV, H)
+                or (pk.dtype, ps.dtype, pv.dtype) != (mx.int8, mx.float32, mx.float16)):
+            raise ValueError("split decode requires full prefix blocks of K, SK, V")
+        extra.extend(prefix)
+    Lkv = split + ki.shape[0] if k_len is None else int(k_len)
+    if not split < Lkv <= split + ki.shape[0]:
+        raise ValueError("k_len must end within the supplied KV tail")
+    if row_ends is not None:
+        if causal or row_ends.shape != (Lq,) or row_ends.dtype != mx.int32:
+            raise ValueError("row_ends must be int32 [Lq] and replaces causal masking")
+        extra.append(row_ends)
     lkp = ((Lkv + BKV - 1) // BKV) * BKV
-    if ki.shape[0] < lkp:
-        pad = lkp - ki.shape[0]
+    if ki.shape[0] < lkp - split:
+        pad = lkp - split - ki.shape[0]
         ki = mx.pad(ki, [(0, pad), (0, 0), (0, 0)])
         v = mx.pad(v, [(0, pad), (0, 0), (0, 0)])
-    blocks = lkp // BKV
+    elif ki.shape[0] > lkp - split:
+        # K_shape[0] controls iteration. Do not traverse unused capacity.
+        ki, v = ki[:lkp - split], v[:lkp - split]
+    blocks = (lkp - split) // BKV
     if sk.shape != (blocks, H) and sk.shape[0] >= blocks:
         sk = sk[:blocks]
     elif sk.shape[0] < blocks:
@@ -179,10 +240,10 @@ def sage_attention_q8_lhd(qi: mx.array, sq: mx.array, ki: mx.array,
     if sgs <= 0:
         raise ValueError("sgs must be positive")
     ntiles = (Lq + BQ * sgs - 1) // (BQ * sgs)
-    return _kernel_lhd(Lq, Lkv, lkp, H, causal, sgs, q_offset)(
+    return _kernel_lhd(Lq, Lkv, lkp, H, causal, sgs, q_offset, split, row_ends is not None)(
         inputs=[mx.contiguous(qi), mx.contiguous(ki), mx.contiguous(v),
                 mx.contiguous(sq), mx.contiguous(sk),
-                mx.array([scale], dtype=mx.float32)],
+                mx.array([scale], dtype=mx.float32), *extra],
         grid=(ntiles * 32 * sgs, H, 1),
         threadgroup=(32 * sgs, 1, 1),
         output_shapes=[(Lq, H, D)],

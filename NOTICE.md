@@ -2,8 +2,8 @@
 
 ## Scope of licenses
 
-**The code in this repository** (Python, Metal shaders, the optional C++/Metal
-extension, benchmarks, tests and documentation) is licensed under the
+**The code in this repository** (Python, Metal shaders, benchmarks, tests
+and documentation) is licensed under the
 **Apache License 2.0** — see `LICENSE`.
 
 **The model weights are NOT part of this repository and are NOT licensed under
@@ -30,14 +30,14 @@ MegaQwen builds on the following projects; they are installed as dependencies
 
 | Component | Role | License |
 |---|---|---|
-| [MLX](https://github.com/ml-explore/mlx) (`mlx>=0.32.4,<0.33`) | Core array / Metal runtime; `mx.fast.metal_kernel`, `mlx.extension` build | MIT |
+| [MLX](https://github.com/ml-explore/mlx) (`mlx>=0.32.4,<0.33`) | Core array / Metal runtime; `mx.fast.metal_kernel` | MIT |
 | [mlx-vlm](https://github.com/BLAKE3-3/MLX-VLM) (`mlx-vlm>=0.4`) | Qwen3-VL text/vision encoder, native VAE weights and loaders | MIT (verify against the installed version) |
 | [mflux](https://github.com/filipstrand/mflux) (0.24.0, **benchmark only**) | Reference implementation for warm end-to-end A/B | MIT (verify against the installed version) |
 | [transformers](https://github.com/huggingface/transformers) / [tokenizers](https://github.com/huggingface/tokenizers) | Prompt template, processor, tokenizer | Apache-2.0 |
 | safetensors, NumPy, Pillow, huggingface_hub | I/O and utilities | see each package's metadata |
 
-The int8 GEMM / attention / fusion kernels in `megaqwen/kernels/` and the
-`csrc/` extension are original to this project. Architecture of the text
+The int8 GEMM / attention / fusion kernels in `megaqwen/kernels/`
+are original to this project. Architecture of the text
 encoder modules in `megaqwen/text_encoder/qwen3vl.py` follows the public
 `mlx_vlm.models.qwen3_vl.language` layout; those modules import upstream code
 rather than copying it.

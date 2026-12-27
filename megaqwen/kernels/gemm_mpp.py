@@ -11,8 +11,10 @@ from pathlib import Path
 
 import mlx.core as mx
 
+from ._mpp import MPP_COMPAT
+
 _METAL = Path(__file__).with_name("metal")
-_HEADER = (_METAL / "mpp_gemm_header.metal")
+_HEADER = MPP_COMPAT + (_METAL / "mpp_gemm_header.metal").read_text()
 _CACHE = {}
 
 _SOURCE = r'''
@@ -36,12 +38,12 @@ auto mB = tB.slice(0, int(tg.x) * __BN__);
 auto mC = tC.slice(int(tg.x) * __BN__, int(tg.y) * __BM__);
 
 matmul2d<desc, execution_simdgroups<__SG__>> op;
-auto cT = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), int32_t>();
+auto cT = op.get_destination_cooperative_tensor<MQ_MPP_TYPE(mA), MQ_MPP_TYPE(mB), int32_t>();
 #pragma unroll
 for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
 op.run(mA, mB, cT);
 
-auto cOut = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), half>();
+auto cOut = op.get_destination_cooperative_tensor<MQ_MPP_TYPE(mA), MQ_MPP_TYPE(mB), half>();
 #pragma unroll
 for (uint16_t i = 0; i < cOut.get_capacity(); ++i) {
   if (cOut.is_valid_element(i)) {
@@ -88,7 +90,7 @@ def _kernel(bm: int, bn: int, sg: int, epilogue: bool, gate_mode: str = "full"):
             name=f"megaqwen_mpp_{bm}_{bn}_{sg}_{'epi' if epilogue else 'plain'}_{gate_mode}",
             input_names=inputs,
             output_names=["C"],
-            header=(_METAL / "mpp_gemm_header.metal").read_text(),
+            header=_HEADER,
             source=_source(bm, bn, sg, epilogue, gate_mode),
         )
     return _CACHE[key]
@@ -184,7 +186,7 @@ constexpr auto desc = matmul2d_descriptor(__BM__, __BN__ * 2, static_cast<int>(d
 auto mA = tA.slice(0, int(tgy) * __BM__);
 auto mB = tB.slice(0, int(tgx) * (__BN__ * 2));
 matmul2d<desc, execution_simdgroups<__SG__>> op;
-auto cT = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), int32_t>();
+auto cT = op.get_destination_cooperative_tensor<MQ_MPP_TYPE(mA), MQ_MPP_TYPE(mB), int32_t>();
 #pragma unroll
 for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
 op.run(mA, mB, cT);
@@ -238,7 +240,7 @@ def mpp_gemm_swiglu(a: mx.array, b: mx.array, scale_a: mx.array,
         kernel = mx.fast.metal_kernel(
             name=f"megaqwen_mpp_swiglu_{bm}_{bn}_{sg}",
             input_names=inputs, output_names=["C"],
-            header=(_METAL / "mpp_gemm_header.metal").read_text(),
+            header=_HEADER,
             source=_swiglu_source(bm, bn, sg),
         )
         _CACHE[key] = kernel

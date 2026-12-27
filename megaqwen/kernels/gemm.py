@@ -6,13 +6,15 @@ from pathlib import Path
 
 import mlx.core as mx
 
+from ._mpp import MPP_COMPAT
+
 _METAL_DIR = Path(__file__).with_name("metal")
 _KERNEL = None
 _EPI_KERNEL = None
 
 
 def _header() -> str:
-    return (_METAL_DIR / "w8a8_gemm_header.metal").read_text()
+    return MPP_COMPAT + (_METAL_DIR / "w8a8_gemm_header.metal").read_text()
 
 
 def _get_kernel():

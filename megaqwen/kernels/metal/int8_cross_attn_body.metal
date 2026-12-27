@@ -74,7 +74,8 @@ constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
 mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> gemm_op;
 auto ct_a = gemm_op.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
 auto ct_b = gemm_op.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-auto ct_c = gemm_op.get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), int32_t>();
+auto ct_c = gemm_op.get_destination_cooperative_tensor<
+    MQ_MPP_TYPE(ct_a), MQ_MPP_TYPE(ct_b), int32_t>();
 
 for (uint j0 = 0; j0 < L2; j0 += kBN) {
   // ---- cooperative load K tile [32,128] and V^T tile [128,32] ----

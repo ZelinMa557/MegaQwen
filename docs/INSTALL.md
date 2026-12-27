@@ -11,24 +11,18 @@
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev,text]"
 
-# 2) 构建 C++ / Metal 扩展（必做，不是可选加速项）
-xcode-select --install                 # 仅当缺少 Xcode 命令行工具时
-python3 setup.py build_ext --inplace
-
-# 3) 下载已量化的 W8A8 权重（约 16 GB）
+# 2) 下载已量化的 W8A8 权重（约 16 GB）
 hf download ZelinMa557/Qwen-Imgae-2.1-Turbo-w8a8-mlx \
   --local-dir models/megaqwen-2.1-turbo-w8a8
 
-# 4) 自检 + 冒烟
+# 3) 自检 + 冒烟
 python3 tools/check_env.py
 python3 -m pytest tests/ -q
 megaqwen generate --model-dir models/megaqwen-2.1-turbo-w8a8 \
   --prompt "a red apple on a wooden table" --size 256 --steps 8 --out /tmp/smoke.png
 ```
 
-如果第 4 步出图，安装就完成了。下面各节是每一步的细节、备选路径和排错。
-
-> **给 agent 的硬要求**：第 2 步的 C++ / Metal 扩展**必须构建**。`csrc/qk_block_store.metal` 把 q/k norm + RoPE + int8 Q/K 量化 + KV cache 原地写融合成一个 MLX primitive；不构建时 pipeline 会**静默回退**到较慢的安全路径，功能不变但 README 的性能数字不再适用。自检里的 `cpp_extension` 未通过就是 FAIL，不是 WARN。
+如果第 3 步出图，安装就完成了。MLX 首次调用时编译 Metal 源码，无需单独构建 C++ 扩展或安装离线 Metal 编译器。
 
 ## 1. 平台与资源要求（硬性）
 
@@ -37,8 +31,7 @@ megaqwen generate --model-dir models/megaqwen-2.1-turbo-w8a8 \
 | 系统 / 芯片 | macOS + Apple Silicon（arm64），带 int8 张量核 / Neural Accelerators（已在 M5 验证） | 无 CUDA / 无 x86 / 无 CPU 回退，直接跑不起来 |
 | Python | ≥ 3.11（开发验证用 3.13） | pyproject 会拒绝安装 |
 | MLX | `>=0.32.4,<0.33` | 自写 Metal kernel 依赖该版本的 stride / `metal_kernel` 行为 |
-| macOS / Metal | MPP matmul2d 路径需 **Metal 4 / macOS 26+ / Xcode 26 Metal Toolchain** | 退回非 MPP 路径，明显变慢；不阻止出图 |
-| 工具链 | Xcode 命令行工具（`xcode-select --install`），用于构建 C++ 扩展 | 无法构建扩展，无法使用快速路径 |
+| macOS / Metal | MPP matmul2d 路径需 **Metal 4 / macOS 26+** | W8A8 内核可能无法编译 |
 | 统一内存 | 建议 ≥ 32 GB；2048² / 多参考图建议 64 GB | 1024² 峰值 MLX 累计分配约 33 GB，2048² 约 46 GB |
 | 磁盘 | 已量化权重约 16 GB；自行量化建议空闲 ≥ 40 GB | 自行量化需原始 snapshot 20–33 GB + 转换产物 16 GB |
 
@@ -57,17 +50,13 @@ pip install -e ".[dev,text]"
 
 **验证**：`python3 tools/check_env.py`，`dep:*` 与 `metal_runtime` 全 PASS。
 
-## 3. 构建 C++ / Metal 扩展（必做）
+## 3. 验证运行时 Metal 内核
 
 ```bash
-xcode-select --install                 # 若尚无命令行工具
-python3 setup.py build_ext --inplace
-# 产物：megaqwen_ext.cpython-3XX-darwin.so、megaqwen_ext.metallib
+python3 -m pytest tests/test_qk_block_store.py tests/test_gemm_mpp.py tests/test_sage_attention.py -q
 ```
 
-`.so` 的文件名必须与当前 Python 版本匹配（如 `cpython-313` 对应 3.13）；换了 Python 版本要重新构建，否则 import 失败并回退。`tools/check_env.py` 的 `cpp_extension` 项会告诉你当前状态：PASS 表示快速路径已就绪，FAIL 时按 `fix` 字段重跑上面的命令。
-
-编译产物（`.so` / `.metallib`）已被 `.gitignore` 忽略，不随仓库分发，每台机器都要自己构建。
+以上测试不需要权重。升级旧版时重新安装 Python 包并重启常驻进程即可。`qk_block_store` 现在直接返回 Q/K、量化尺度及 V，MLX 根据这些输出安排后续 attention 的读取顺序。
 
 ## 4. 获取权重
 
@@ -128,7 +117,7 @@ python3 tools/check_env.py --json             # agent 读（含 fix 字段）
 python3 tools/check_env.py --model-dir /path/to/other/model
 ```
 
-检查 22 项：Python / macOS / Metal 4 / 统一内存、9 个依赖包的版本与可导入性、Metal 运行时、权重目录关键文件、`LICENSE` / `NOTICE.md`、Metal 源码、C++ 扩展、CLI、磁盘、代理变量。有 `FAIL` 时退出码 1 并给出修复命令；`WARN` 不阻止使用。
+检查 Python / macOS / Metal 4 / 统一内存、依赖包的版本与可导入性、Metal 运行时、权重目录关键文件、`LICENSE` / `NOTICE.md`、Metal 源码、CLI、磁盘、代理变量。有 `FAIL` 时退出码 1 并给出修复命令；`WARN` 不阻止使用。
 
 ## 6. 使用
 
@@ -197,7 +186,7 @@ curl -s -X POST http://127.0.0.1:8189/v1/jobs/$JOB/cancel           # 取消 que
 ## 7. 验证与基准
 
 ```bash
-python3 -m pytest tests/ -q                 # 全套（本机 60 passed）
+python3 -m pytest tests/ -q                 # 全套
 python3 -m pytest tests/test_queue.py -q    # 纯逻辑，最快
 python3 comfyui-megaqwen/tests/selftest.py # 可选节点的独立自测（不需要 ComfyUI）
 ```
@@ -210,9 +199,7 @@ python3 comfyui-megaqwen/tests/selftest.py # 可选节点的独立自测（不�
 |---|---|
 | `No module named mlx` / CLI 找不到 | `pip install -e ".[dev,text]"`，或用 `python3 -m megaqwen.cli` |
 | MLX 版本不符 | 固定 `mlx>=0.32.4,<0.33`；自写 kernel 与 stride 行为绑定该版本 |
-| `cpp_extension` FAIL / 出图明显慢 | 在仓库根运行 `python3 setup.py build_ext --inplace`（需要 Xcode 命令行工具） |
-| MPP / `matmul2d_descriptor` 编译失败 | 确认 macOS 26+、Xcode 26 Metal Toolchain；否则用非 MPP 路径 |
-| `.so` 导入失败 | Python 版本与 `.so` 的 `cpython-3XX` 后缀要一致，重跑 `setup.py build_ext --inplace` |
+| MPP / `get_destination_cooperative_tensor` 编译失败 | 确认 macOS 26+、MLX 版本及项目代码已更新，重启进程后运行第 3 节的内核测试 |
 | `--model-dir` 加载报错 | 检查是否指向**转换后**目录（有 `dit.safetensors` + `quant.json`），不是原始 BF16 snapshot |
 | `RuntimeError: edit requires the native mlx-vlm...` | 装 `.[text]` extra，并确认 `text_encoder/` 与 `vae/` 齐全 |
 | localhost 请求返回 502 / connection refused | 环境变量里的 `HTTP_PROXY` / `ALL_PROXY` 会劫持本机请求；curl 加 `--noproxy '*'`，或设 `NO_PROXY=127.0.0.1,localhost` |
@@ -224,5 +211,5 @@ python3 comfyui-megaqwen/tests/selftest.py # 可选节点的独立自测（不�
 ## 9. 边界
 
 - 代码 Apache-2.0；权重与量化衍生权重受 Qwen Research License 约束，不要在宣传或产品里暗示可商用、不要说 "open-source model"。
-- `models/`、`.deps/`、`build/`、`.clang_cache/`、编译产物（`.so` / `.metallib`）与本地调试数据不随仓库分发（见 `.gitignore`）。
+- `models/`、`.deps/`、`build/` 与本地调试数据不随仓库分发（见 `.gitignore`）。
 - ComfyUI 节点包 `comfyui-megaqwen/` 是**实验性、非首发必备**的轻量 HTTP client，未做真实 ComfyUI 联调，欢迎社区接手；不要宣称 "ComfyUI-compatible"。

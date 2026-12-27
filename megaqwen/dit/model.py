@@ -124,7 +124,7 @@ class QwenImage21DiT(nn.Module):
         slots = image_pad_mask.astype(mx.bool_).reshape(-1).tolist()
         if len(slots) != L:
             raise ValueError(f'image_pad_mask length {len(slots)} != text {L}')
-        pieces, image_ids, blocks, segments = [], [], [], []
+        pieces, blocks, segments = [], [], []
         cursor = image_cursor = seq_len = 0
         for image_id, (_, h, w) in enumerate(reference_image_shapes):
             count = h * w
@@ -140,11 +140,9 @@ class QwenImage21DiT(nn.Module):
             if start > cursor:
                 n = start - cursor
                 pieces.append(txt[cursor:start])
-                image_ids.extend([-1] * n)
                 segments.append((seq_len, seq_len + n, -1))
                 seq_len += n
             pieces.append(images[image_cursor:image_cursor + count])
-            image_ids.extend([image_id] * count)
             blocks.append((seq_len, h, w))
             segments.append((seq_len, seq_len + count, image_id))
             seq_len += count
@@ -153,26 +151,13 @@ class QwenImage21DiT(nn.Module):
         if cursor < L:
             n = L - cursor
             pieces.append(txt[cursor:])
-            image_ids.extend([-1] * n)
             segments.append((seq_len, seq_len + n, -1))
             seq_len += n
         target_len = target_tokens.shape[0]
         pieces.append(images[image_cursor:])
-        image_ids.extend([len(reference_image_shapes)] * target_len)
         blocks.append((seq_len, target_h, target_w))
         segments.append((seq_len, seq_len + target_len, len(reference_image_shapes)))
-        h_joint = mx.concatenate(pieces, axis=0)
-        ids = mx.array(image_ids, dtype=mx.int32)
-        target_mask = ids == len(reference_image_shapes)
-        return h_joint, ids, blocks, target_mask, segments
-
-    @staticmethod
-    def _block_causal_mask(image_ids: mx.array) -> mx.array:
-        idx = mx.arange(image_ids.shape[0])
-        causal = idx[:, None] >= idx[None, :]
-        same = (image_ids[:, None] == image_ids[None, :]) & (image_ids[:, None] >= 0)
-        allowed = causal | same
-        return mx.where(allowed, 0.0, -1e9).astype(mx.float16)
+        return mx.concatenate(pieces, axis=0), blocks, segments
 
     def prefill(self, img_tokens: mx.array, txt_feats: mx.array,
                 timestep: float | mx.array, image_h: int, image_w: int,
@@ -181,6 +166,7 @@ class QwenImage21DiT(nn.Module):
                 image_pad_mask: mx.array | None = None):
         """First denoising step: full joint pass, return (velocity, KVCache)."""
         from .cache import KVCache
+        from ..kernels.sage_attention import segment_ends
 
         L = txt_feats.shape[0]
         N = img_tokens.shape[0]
@@ -192,20 +178,14 @@ class QwenImage21DiT(nn.Module):
         mod_zero = self.modulation(_silu(self.time_embed(mx.zeros_like(t))))
         modulation = mx.concatenate([mod, mod_zero], axis=0)
 
-        mask = None
-        target_mask = None
-        segments = None
         if reference_latents is not None:
             if reference_image_shapes is None or image_pad_mask is None:
                 raise ValueError("edit prefill needs reference shapes and image_pad_mask")
-            x, ids, blocks, target_mask, segments = self._joint_edit_inputs(
+            x, blocks, segments = self._joint_edit_inputs(
                 img_tokens, txt_feats, reference_latents, reference_image_shapes, image_pad_mask,
                 image_h, image_w)
             cos, sin = build_rope_cache_layout(
                 0, blocks, axes_dims=self.config.axes_dims, theta=self.config.rope_theta)
-            mask = self._block_causal_mask(ids)
-            prefix_len = x.shape[0] - N
-            text_len_for_block = x.shape[0]
         else:
             txt = self.txt_in(txt_feats)
             img = self.img_in(img_tokens)
@@ -213,22 +193,29 @@ class QwenImage21DiT(nn.Module):
             cos, sin = build_rope_cache(
                 L, image_h, image_w, axes_dims=self.config.axes_dims, theta=self.config.rope_theta
             )
-            prefix_len = L
-            text_len_for_block = L
             segments = [(0, L, -1), (L, L + N, 0)]
 
+        # Only the final image is denoised. All preceding text and references
+        # share t=0 modulation, regardless of how their attention is masked.
+        prefix_len = x.shape[0] - N
+        visibility = segments
+        mask = None
+        if reference_latents is not None:
+            row_ends = segment_ends(segments)
+            # Multiple references amortize the per-tile mask checks. With
+            # zero or one reference the original dispatches are competitive.
+            if len(blocks) > 2 and x.shape[0] >= 4096:
+                visibility = row_ends
+            # Lazy: only the SDPA fallback consumes the dense mask.
+            visible = mx.arange(x.shape[0])[None, :] < row_ends[:, None]
+            mask = mx.where(visible, 0.0, -mx.inf).astype(mx.float16)
         cache = KVCache.empty(
             len(self.blocks), prefix_len, N, self.config.heads, self.config.head_dim,
             pad_to_block=any(block.attn.use_sage for block in self.blocks))
         cache.cos = cos[-N:]
         cache.sin = sin[-N:]
         for block, layer in zip(self.blocks, cache.layers):
-            x, ck, cv = block.prefill(
-                x, modulation, cos, sin, text_len_for_block, layer.k, layer.v,
-                mask=mask, target_mask=target_mask,
-                cache_k_i8=layer.k_i8, cache_k_scale=layer.k_scale,
-                cache_k_len=cache.total_len, segments=segments)
-            layer.k, layer.v = ck, cv
+            x = block.cached(x, modulation, cos, sin, layer, visibility=visibility, mask=mask)
 
         x_img = x[-N:]
         scale = self.norm_out_linear(_silu(temb))
@@ -256,11 +243,7 @@ class QwenImage21DiT(nn.Module):
                 axes_dims=self.config.axes_dims, theta=self.config.rope_theta)
             cos_img, sin_img = cos[cache.prefix_len:], sin[cache.prefix_len:]
         for block, layer in zip(self.blocks, cache.layers):
-            img, ck, cv = block.decode_target(
-                img, modulation, cos_img, sin_img, cache.prefix_len, layer.k, layer.v,
-                k_cache_i8=layer.k_i8, k_cache_scale=layer.k_scale,
-                k_cache_len=cache.total_len)
-            layer.k, layer.v = ck, cv
+            img = block.cached(img, modulation, cos_img, sin_img, layer)
 
         scale = self.norm_out_linear(_silu(temb))
         img = self.norm_out(img) * (1.0 + scale)

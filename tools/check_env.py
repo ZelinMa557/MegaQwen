@@ -78,8 +78,8 @@ def check_platform() -> None:
     major = int(mac.split(".")[0]) if mac and mac.split(".")[0].isdigit() else 0
     add("apple_silicon", "PASS", f"macOS {mac}, {platform.machine()}", "")
     if major and major < 26:
-        add("metal4_mpp", "WARN", f"macOS {mac} < 26",
-            "MPP matmul2d 需要 Metal 4 / macOS 26+ / Xcode 26 Metal Toolchain；否则走非 MPP 路径，速度较慢。")
+        add("metal4_mpp", "FAIL", f"macOS {mac} < 26",
+            "W8A8 的 MPP matmul2d 需要 Metal 4 / macOS 26+。")
     else:
         add("metal4_mpp", "PASS", f"macOS {mac} 满足 MPP 的最低系统要求", "")
     mem = None
@@ -134,7 +134,7 @@ def check_metal() -> None:
 def check_weights(model_dir: Path) -> None:
     if not model_dir.is_dir():
         add("weights", "FAIL", f"目录不存在: {model_dir}",
-            "下载官方 Qwen-Image-2.1-Turbo 后用 tools/quantize.py 转换；见 docs/INSTALL.md §3。")
+            "下载已转换权重或用 tools/quantize.py 转换官方权重；见 docs/INSTALL.md §4。")
         return
     missing = [f for f in WEIGHT_FILES if not (model_dir / f).is_file()]
     if missing:
@@ -150,16 +150,13 @@ def check_weights(model_dir: Path) -> None:
 
 
 def check_repo() -> None:
-    metal = list((ROOT / "megaqwen/kernels/metal").glob("*.metal"))
-    add("metal_sources", "PASS" if len(metal) > 10 else "FAIL",
-        f"{len(metal)} 个 .metal 源文件",
-        "" if len(metal) > 10 else "pip install -e . 应包含 package-data；检查仓库是否完整。")
-    try:
-        import megaqwen_ext  # noqa: F401
-        add("cpp_extension", "PASS", "megaqwen_ext 可导入（原地写 KV cache 的快速路径）", "")
-    except Exception:
-        add("cpp_extension", "FAIL", "未构建 / 不可导入；会回退到慢速安全路径，发布的性能数字不适用",
-            "python3 setup.py build_ext --inplace  （需要 Xcode 命令行工具；见 docs/INSTALL.md §3）")
+    metal = {p.name for p in (ROOT / "megaqwen/kernels/metal").glob("*.metal")}
+    missing = {"qk_block_store.metal", "sage_attention_lhd.metal", "sage_attention_header.metal",
+               "mpp_gemm_header.metal", "fused_header.metal", "ln_mod_quant.metal",
+               "swiglu_quant.metal", "quant_rows.metal"} - metal
+    add("metal_sources", "FAIL" if missing else "PASS",
+        f"缺少: {', '.join(sorted(missing))}" if missing else f"{len(metal)} 个 .metal 源文件",
+        "检查仓库是否完整并重新安装 Python 包；见 docs/INSTALL.md §3。" if missing else "")
     try:
         out = subprocess.check_output(
             [sys.executable, "-m", "megaqwen.cli", "--version"],

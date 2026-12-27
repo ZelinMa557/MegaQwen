@@ -6,6 +6,8 @@ from pathlib import Path
 
 import mlx.core as mx
 
+from ._mpp import MPP_COMPAT
+
 _METAL_DIR = Path(__file__).with_name("metal")
 _KERNEL = None
 
@@ -13,7 +15,7 @@ _KERNEL = None
 def _get_kernel():
     global _KERNEL
     if _KERNEL is None:
-        header = (_METAL_DIR / "int8_cross_attn_header.metal").read_text()
+        header = MPP_COMPAT + (_METAL_DIR / "int8_cross_attn_header.metal").read_text()
         body = (_METAL_DIR / "int8_cross_attn_body.metal").read_text()
         _KERNEL = mx.fast.metal_kernel(
             name="megaqwen_int8_cross_attn",

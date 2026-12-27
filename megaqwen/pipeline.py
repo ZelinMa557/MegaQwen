@@ -143,7 +143,8 @@ class MegaQwenPipeline:
             z = self.vae.encode(pixels)  # [1,64,1,h,w], already normalized
             h, w = z.shape[-2:]
             shapes.append((1, h, w))
-            ref_latents.append(z[0, :, 0].reshape(h * w, 64))
+            # One DiT token is the channel vector at one (y, x), in raster order.
+            ref_latents.append(z[0, :, 0].reshape(self.latent_channels, h * w).T)
         if height is None:
             height = refs[-1].height
         if width is None:

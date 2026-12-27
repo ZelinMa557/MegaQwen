@@ -141,3 +141,31 @@ def test_edit_prefill_decode_runs_with_reference():
     assert bool(mx.all(mx.isfinite(first)))
     assert bool(mx.all(mx.isfinite(dec)))
     assert cache.target_len == 4 and cache.prefix_len == 8
+
+
+def test_w8a8_multi_edit_uses_padded_sage_cache():
+    mx.random.seed(7)
+    model = QwenImage21DiT(DiTConfig(
+        hidden=512, heads=4, layers=1, mlp=1024, context_dim=512, quant="int8",
+    ))
+    img = mx.random.normal((16, 64))
+    txt = mx.random.normal((7, 512))
+    refs = mx.random.normal((12, 64))
+    mask = mx.array([False, True, False, True, False, True, False])
+
+    model.blocks[0].attn.use_sage = True
+    first, cache = model.prefill(
+        img, txt, 0.5, 4, 4, reference_latents=refs,
+        reference_image_shapes=[(1, 2, 2)] * 3, image_pad_mask=mask,
+    )
+    assert cache.total_len == 32 and cache.prefix_len == 16
+    layer = cache.layers[0]
+    assert layer.k_i8.shape == (64, 4, 128)
+    initial_v = layer.v
+    dec = model.decode(img + 1, cache, 0.3, 4, 4)
+    mx.eval(first, dec)
+    assert mx.all(mx.isfinite(first)) and mx.all(mx.isfinite(dec))
+    assert mx.any(layer.k_i8[:32] != 0)
+    assert mx.array_equal(initial_v[:16], layer.v[:16])
+    assert not mx.array_equal(initial_v[16:32], layer.v[16:32])
+    assert mx.all(layer.v[32:] == 0)

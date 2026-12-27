@@ -2,11 +2,17 @@
 
 **W8A8 int8 inference for Qwen-Image-2.1-Turbo on Apple Silicon**, built on MLX and Metal.
 
-MegaQwen is designed around two ideas: **use the int8 tensor cores of the new-generation Apple Silicon chips for real compute**, and **fuse away the intermediate tensors on the DiT hot path**. On an M5 (32 GB), warm end-to-end generation is **1.35–1.99× faster than mflux 0.24 (q8)**, with the largest gains on image editing and multi-reference workloads.
-
-![Warm end-to-end latency: MegaQwen vs mflux](assets/benchmark_warm.png)
+MegaQwen uses Apple Silicon's int8 tensor cores for computation and fuses operations to avoid materializing intermediate tensors in the DiT.
 
 > **Not an official Qwen project.** The code is Apache-2.0; Qwen-Image-2.1 / Turbo weights and any quantized derivatives remain under the **Qwen Research License** (non-commercial research and evaluation only). No weights are distributed in this repository.
+
+## Update · December 27, 2026
+
+- **macOS 27:** Fixed Metal compilation for int8 GEMM, cross-attention and Sage attention. The macOS 26 code path keeps the original MPP operand types.
+- **Image editing:** Fixed how `edit()` packs reference images. Each token now contains all 64 channels at one spatial position. This fixes a layout error that could cause the model to ignore the reference or produce noise with multiple images.
+- **Simpler installation:** MLX now compiles the fused Q/K and KV-cache kernel at runtime. No separate C++ build or offline Metal compiler is required. Sage attention uses runtime KV lengths and a compact visibility mask for large multi-reference edits.
+
+Thanks to [@bharvey42](https://github.com/bharvey42) for reporting both issues in [#1](https://github.com/ZelinMa557/MegaQwen/issues/1) and sharing the `remove_addrspace_t` fix for macOS 27.
 
 ---
 
@@ -20,25 +26,29 @@ The rest of the model is deliberately mixed: MLX-native W8A16 (bf16) text encode
 
 ### 2. Fuse the whole hot path
 
-18 hand-written Metal kernels in `megaqwen/kernels/metal/` plus a small C++/Metal extension in `csrc/`. One DiT block looks like this:
+MLX compiles the shaders in `megaqwen/kernels/metal/` on first use. One DiT block looks like this:
 
 | Stage | Fused into |
 |---|---|
 | LayerNorm + modulation + activation quant | `ln_mod_quant` — modulation is a selector, no `[M,D]` tensors are materialized |
-| q/k norm + RoPE + int8 Q/K + KV-cache write | `qk_block_store` C++ primitive, writes the cache in place |
+| q/k norm + RoPE + int8 Q/K + KV-cache update | `qk_block_store` returns quantized Q/K, scales and fp16 V as explicit MLX outputs |
 | GEMM + dequant + residual / gate | `w8a8_gemm_*` / `mpp_gemm_*` epilogues |
 | SwiGLU + output quant | `swiglu_quant`, directly on the fused `gu` tensor (no `split` / `contiguous`) |
 | Attention | Sage kernel reads the production `[L,H,D]` cache layout directly — no adapter transpose or copy |
 
-The KV cache is a single `[L,H,D]` buffer; prefill segments are zero-copy views rather than separate allocations. The goal is fewer launches, fewer passes over unified memory, and no short-lived `[M,D]` intermediates — not fewer lines of Python.
+Each layer keeps contiguous `[L,H,D]` K and V tensors. During decode, complete prefix blocks retain their values. If a 64-token K block spans the prefix and target, the kernel recomputes its shared scale. Explicit outputs let MLX order cache updates before attention reads.
 
 ### 3. Attack attention where it actually dominates
 
-Sage-style attention: int8 Q (per-token) and K (per-64-token-block), fp16 V, **int8 QK + fp16 PV**, per-thread online softmax, no threadgroup memory, causal / non-causal variants selected automatically. Doubling resolution grows attention ~4× but linear layers only ~2×; reference images extend the key length further. That is why the biggest wins below are the 2048² and multi-reference edit cases, while 1024² text-to-image is the modest one.
+Sage-style attention uses int8 Q (per token) and K (per 64-token block), fp16 V, **int8 QK + fp16 PV**, and online softmax without threadgroup memory. For large multi-reference prompts, prefill uses one exclusive KV end index per query. Each query tile stops after its last visible KV block, without scanning a dense mask.
 
 ---
 
 ## Benchmarks
+
+These are **historical results** from the original extension-based release, before the reference-image fix. They measure latency, not edit fidelity, and have not been rerun on the current implementation.
+
+![Original warm end-to-end latency: MegaQwen vs mflux](assets/benchmark_warm.png)
 
 Warm steady-state, Apple M5 / 32 GB / macOS 26 / MLX 0.32.4, Turbo 8 steps, seed 0; **2 full warmups + 2 timed runs** per scenario, timed from `generate()`/`edit()` to `mx.eval` + `mx.synchronize` (no model load, no PNG save). Comparison: mflux 0.24.0 with `quantize=8` (weight-only), same machine and prompts.
 
@@ -99,7 +109,7 @@ To reproduce, pass the model card's `prompt` / `edit_prompt` strings to `pipe.ge
 | | |
 |---|---|
 | Hardware | Apple Silicon with int8 tensor cores / Neural Accelerators; **validated on M5** |
-| System | macOS 26+ with **Xcode 26 Metal Toolchain** + Command Line Tools (Metal 4 `matmul2d` path) |
+| System | macOS 26+ with Metal 4 `matmul2d` support |
 | Python / MLX | Python ≥ 3.11, `mlx>=0.32.4,<0.33` |
 | Memory | ≥ 32 GB unified memory for 1024²; 64 GB recommended for 2048² / multi-reference |
 | Disk | ~16 GB for the quantized weights (~40 GB if you quantize the official BF16 snapshot yourself) |
@@ -117,26 +127,22 @@ Run from the repository root:
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev,text]"
 
-# 2. Build the C++/Metal extension (REQUIRED for the fast path)
-xcode-select --install                 # only if Command Line Tools are missing
-python3 setup.py build_ext --inplace    # -> megaqwen_ext.*.so + megaqwen_ext.metallib
-
-# 3. Download the pre-quantized W8A8 weights (~16 GB)
+# 2. Download the pre-quantized W8A8 weights (~16 GB)
 hf download ZelinMa557/Qwen-Imgae-2.1-Turbo-w8a8-mlx \
   --local-dir models/megaqwen-2.1-turbo-w8a8
 
-# 4. Verify
+# 3. Verify
 python3 tools/check_env.py
-python3 -m pytest tests/ -q             # 60 passed
+python3 -m pytest tests/ -q
 
-# 5. Generate
+# 4. Generate
 megaqwen generate --model-dir models/megaqwen-2.1-turbo-w8a8 \
   --prompt "a red apple on a wooden table" --size 1024 --steps 8 --out out.png
 ```
 
-> **Installing as an AI agent / for someone else:** read [AGENTS.md](AGENTS.md) and [docs/INSTALL.md](docs/INSTALL.md) first. The **C++/Metal extension is a required install step, not an optional extra** — it fuses q/k norm, RoPE, int8 quantization and the in-place KV-cache write. Without it the pipeline silently falls back to a slower safe path and the numbers above do not apply. `python3 tools/check_env.py --json` reports a `fix` command for every failed check. Do not guess at code changes when a check fails.
+> For troubleshooting, see [docs/INSTALL.md](docs/INSTALL.md). `python3 tools/check_env.py --json` reports a `fix` for each failed check.
 
-Instead of step 3, you can quantize the official checkpoint yourself (requires accepting the Qwen Research License, ~20–33 GB source snapshot):
+Instead of step 2, you can quantize the official checkpoint yourself (requires accepting the Qwen Research License, ~20–33 GB source snapshot):
 
 ```bash
 hf download Qwen/Qwen-Image-2.1-Turbo --local-dir models/Qwen-Image-2.1-Turbo
@@ -191,10 +197,10 @@ Full CLI/API/HTTP reference, troubleshooting table and failure handling: [docs/I
 | `benchmarks/` | Reproducible A/B matrix, micro-benchmarks, `results/*.json` |
 | `tests/` | pytest suite |
 
-Key code: `megaqwen/kernels/` (Metal kernels, MPP GEMM, Sage attention), `megaqwen/dit/` (blocks, `[L,H,D]` KV cache, segment attention), `megaqwen/quant/` (offline W8A8 conversion), `csrc/` (C++ cache-store primitive), `tools/quantize.py`, `tools/check_env.py`.
+Key code: `megaqwen/kernels/` (Metal kernels, MPP GEMM, Sage attention), `megaqwen/dit/` (blocks, `[L,H,D]` KV cache, segment attention), `megaqwen/quant/` (offline W8A8 conversion), `tools/quantize.py`, `tools/check_env.py`.
 
 ---
 
 ## License & scope
 
-Code, Metal shaders, the C++ extension, benchmarks and docs: **Apache-2.0** ([LICENSE](LICENSE)). The model weights and their quantized derivatives are **not** part of this repository and are **not** Apache-2.0 — they are governed by the **Qwen RESEARCH LICENSE AGREEMENT** (non-commercial research/evaluation only; commercial use requires a separate agreement with Qwen). See [NOTICE.md](NOTICE.md) for attribution and redistribution requirements. No trademark rights are granted. Built with Qwen; not affiliated with or endorsed by the Qwen team.
+Code, Metal shaders, benchmarks and docs: **Apache-2.0** ([LICENSE](LICENSE)). The model weights and their quantized derivatives are **not** part of this repository and are **not** Apache-2.0 — they are governed by the **Qwen RESEARCH LICENSE AGREEMENT** (non-commercial research/evaluation only; commercial use requires a separate agreement with Qwen). See [NOTICE.md](NOTICE.md) for attribution and redistribution requirements. No trademark rights are granted. Built with Qwen; not affiliated with or endorsed by the Qwen team.

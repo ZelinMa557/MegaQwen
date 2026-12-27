@@ -11,7 +11,7 @@
 ## 1. 前置条件
 
 - macOS + Apple Silicon，已准备好的 MegaQwen 量化模型目录（`models/megaqwen-2.1-turbo-w8a8`）
-- Python 环境里装好了 `megaqwen`（`pip install -e .`），且 `mlx`、C++ 扩展可用
+- 服务端 Python 环境已安装 `megaqwen`（`pip install -e ".[text]"`），且 MLX / Metal 运行时可用
 - ComfyUI（自带 `torch` / `numpy` / `Pillow`，**节点本身不需要额外 pip 依赖**）
 
 ## 2. 安装节点

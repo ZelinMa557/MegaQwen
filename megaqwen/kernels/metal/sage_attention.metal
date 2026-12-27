@@ -21,14 +21,14 @@ auto tQ = gQ.slice(0, int(q0));
 constexpr auto qk_d = matmul2d_descriptor(BQ, BKV, SAGE_D, false, true, true,
                                           matmul2d_descriptor::mode::multiply);
 matmul2d<qk_d, metal::execution_simdgroup> qk_op;
-auto cS = qk_op.get_destination_cooperative_tensor<decltype(tQ), decltype(gK), int32_t>();
+auto cS = qk_op.get_destination_cooperative_tensor<MQ_MPP_TYPE(tQ), MQ_MPP_TYPE(gK), int32_t>();
 
 constexpr auto pv_d = matmul2d_descriptor(BQ, 64, BKV, false, false, true,
                                           matmul2d_descriptor::mode::multiply_accumulate);
 matmul2d<pv_d, metal::execution_simdgroup> pv_op;
 auto cP = pv_op.get_left_input_cooperative_tensor<half, half, float>();
-auto cOa = pv_op.get_destination_cooperative_tensor<decltype(cP), decltype(gV), float>();
-auto cOb = pv_op.get_destination_cooperative_tensor<decltype(cP), decltype(gV), float>();
+auto cOa = pv_op.get_destination_cooperative_tensor<MQ_MPP_TYPE(cP), MQ_MPP_TYPE(gV), float>();
+auto cOb = pv_op.get_destination_cooperative_tensor<MQ_MPP_TYPE(cP), MQ_MPP_TYPE(gV), float>();
 
 const int l = int(lane);
 const int rbase = ((l >> 1) & 3) + 4 * ((l >> 4) & 1);

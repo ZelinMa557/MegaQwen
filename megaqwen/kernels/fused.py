@@ -2,12 +2,53 @@
 
 from __future__ import annotations
 
+from functools import cache
 from pathlib import Path
 
 import mlx.core as mx
 
 _METAL = Path(__file__).with_name("metal")
 _CACHE = {}
+
+
+@cache
+def _qk_store_kernel(decode: bool):
+    inputs = ["QKV", "WQ", "WK", "COS", "SIN"]
+    if decode:
+        inputs += ["PREV_K", "PREV_SK", "PREV_V", "OFFSET"]
+    return mx.fast.metal_kernel(
+        name="megaqwen_qk_store_decode" if decode else "megaqwen_qk_store_prefill",
+        input_names=inputs, output_names=["QI", "SQ", "KI", "SK", "V"],
+        header=f"#define MQ_DECODE {int(decode)}\n",
+        source=(_METAL / "qk_block_store.metal").read_text(),
+    )
+
+
+def qk_block_store(qkv: mx.array, wq: mx.array, wk: mx.array, cos: mx.array,
+                   sin: mx.array, *, offset: int = 0,
+                   previous: tuple[mx.array, mx.array, mx.array] | None = None):
+    """Normalize, rotate and quantize Q/K; return Q, SQ and a new padded K, SK, V."""
+    m, projections, h, d = qkv.shape
+    if (projections, d) != (3, 128) or qkv.dtype != mx.float16:
+        raise ValueError("qkv must be fp16 [M,3,H,128]")
+    if wq.shape != (d,) or wk.shape != (d,) or cos.shape != (m, 64) or sin.shape != cos.shape:
+        raise ValueError("invalid Q/K norm weights or RoPE tables")
+    inputs = [qkv, *(x.astype(mx.float32) for x in (wq, wk, cos, sin))]
+    blocks = (offset + m + 63) // 64
+    shape = (blocks * 64, h, d)
+    if offset:
+        if offset < 0 or previous is None:
+            raise ValueError("decode requires a positive prefix length and previous cache")
+        k, sk, v = previous
+        if (k.shape != shape or v.shape != shape or sk.shape != (blocks, h)
+                or (k.dtype, sk.dtype, v.dtype) != (mx.int8, mx.float32, mx.float16)):
+            raise ValueError("incompatible K, SK, V cache")
+        inputs.extend([k, sk, v, mx.array([offset], dtype=mx.uint32)])
+    return _qk_store_kernel(bool(offset))(
+        inputs=inputs, grid=(blocks * 256, h, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(m, h, d), (m, h), shape, (blocks, h), shape],
+        output_dtypes=[mx.int8, mx.float32, mx.int8, mx.float32, mx.float16],
+    )
 
 
 def _kernel(name: str, inputs: list[str], outputs: list[str], body_file: str,

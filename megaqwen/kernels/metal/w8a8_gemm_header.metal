@@ -130,9 +130,8 @@ void w8a8_gemm_impl(const device int8_t *A, const device int8_t *B,
       gemm_op.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
   auto ct_b =
       gemm_op.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-  auto ct_c =
-      gemm_op.get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b),
-                                                 int32_t>();
+  auto ct_c = gemm_op.get_destination_cooperative_tensor<
+      MQ_MPP_TYPE(ct_a), MQ_MPP_TYPE(ct_b), int32_t>();
 
   int32_t c_frags[TM * TN][kElemsPerFrag];
   for (int f = 0; f < TM * TN; f++) {

@@ -1,5 +1,8 @@
+from unittest.mock import Mock
+
 import mlx.core as mx
 import pytest
+from PIL import Image
 
 from megaqwen.dit.model import DiTConfig, QwenImage21DiT
 from megaqwen.pipeline import MegaQwenPipeline
@@ -39,3 +42,28 @@ def test_pipeline_cancel_between_steps():
     job.cancel_event.set()
     with pytest.raises(JobCancelled):
         pipe.generate("x", height=32, width=32, steps=2, seed=0, job=job)
+
+
+@pytest.mark.parametrize("grids", [[(4, 4)], [(2, 8), (4, 4), (8, 2)]])
+def test_edit_packs_one_channel_vector_per_spatial_position(grids):
+    # Each reference, channel and position has a distinct value. A plain
+    # CHW -> [h*w, C] reshape has the right shape but mixes spatial positions.
+    refs, latents, expected = [], [], []
+    for i, (h, w) in enumerate(grids):
+        refs.append(Image.new("RGB", (w * 16, h * 16)))
+        z = mx.arange(64 * h * w, dtype=mx.float32).reshape(1, 64, 1, h, w) + i * 10000
+        latents.append(z)
+        expected.extend(z[0, :, 0, y, x] for y in range(h) for x in range(w))
+
+    dit = Mock()
+    dit.prefill.return_value = (mx.zeros((16, 64)), None)
+    dit.decode.return_value = mx.zeros((16, 64))
+    vae = Mock()
+    vae.encode.side_effect = latents
+    pipe = MegaQwenPipeline(dit, Mock(), lambda z, h, w: z,
+                            encode_edit=lambda prompt, images: (None, None), vae=vae)
+    pipe.edit("test", refs, output_resolution=64, steps=2)
+
+    kwargs = dit.prefill.call_args.kwargs
+    assert kwargs["reference_image_shapes"] == [(1, h, w) for h, w in grids]
+    assert mx.array_equal(kwargs["reference_latents"], mx.stack(expected))

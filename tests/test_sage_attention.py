@@ -3,7 +3,7 @@ import math
 import mlx.core as mx
 import pytest
 
-from megaqwen.kernels.sage_attention import sage_attention
+from megaqwen.kernels.sage_attention import sage_attention, sage_attention_q8_lhd, segment_ends
 
 
 def _quant_q(x):
@@ -149,3 +149,60 @@ def test_sage_attention_accepts_padded_kv_with_true_length():
     out = sage_attention(qi, kp, vp, sq, skb, k_len=70)
     mx.eval(ref, out)
     assert float(mx.max(mx.abs(out.astype(mx.float32) - ref.astype(mx.float32)))) < 1e-5
+
+
+@pytest.mark.parametrize("prefix,target", [(64, 64), (83, 131), (191, 33)])
+def test_split_decode_matches_contiguous(prefix, target):
+    mx.random.seed(prefix)
+    length = prefix + target
+    split = prefix // 64 * 64
+    h = 2
+    q = mx.random.randint(-100, 100, (target, h, 128)).astype(mx.int8)
+    sq = mx.random.uniform(0.01, 0.02, (target, h))
+    fixed = (mx.random.randint(-100, 100, (split, h, 128)).astype(mx.int8),
+             mx.random.uniform(0.01, 0.02, (split // 64, h)),
+             mx.random.normal((split, h, 128)).astype(mx.float16))
+    # A partial prefix block is requantized with the target, never split.
+    n = length - split
+    tail = (mx.random.randint(-100, 100, (n, h, 128)).astype(mx.int8),
+            mx.random.uniform(0.01, 0.02, ((n + 63) // 64, h)),
+            mx.random.normal((n, h, 128)).astype(mx.float16))
+    full = tuple(mx.concatenate(pair) for pair in zip(fixed, tail))
+    ref = sage_attention_q8_lhd(q, sq, *full)
+    out = sage_attention_q8_lhd(q, sq, *tail, prefix=fixed, k_len=length)
+    assert mx.array_equal(out, ref)
+    with pytest.raises(ValueError, match="full prefix blocks"):
+        sage_attention_q8_lhd(q, sq, *tail, prefix=(fixed[0][1:], *fixed[1:]))
+
+
+def test_single_prefill_matches_segments_across_tile_boundaries():
+    mx.random.seed(22)
+    segments = [(0, 3, -1), (3, 67, 0), (67, 72, -1), (72, 152, 1),
+                (152, 154, -1), (154, 166, 2), (166, 181, -1), (181, 277, 3)]
+    n, h = 277, 2
+    q = mx.random.randint(-100, 100, (n, h, 128)).astype(mx.int8)
+    k = mx.random.randint(-100, 100, (320, h, 128)).astype(mx.int8)
+    sq = mx.random.uniform(0.01, 0.02, (n, h))
+    sk = mx.random.uniform(0.01, 0.02, (5, h))
+    v = mx.random.normal(k.shape).astype(mx.float16)
+    ends = segment_ends(segments)
+    assert ends[:5].tolist() == [1, 2, 3, 67, 67]
+    out = sage_attention_q8_lhd(q, sq, k, sk, v, k_len=n, row_ends=ends)
+    ref = mx.concatenate([
+        sage_attention_q8_lhd(q[a:b], sq[a:b], k, sk, v, k_len=b,
+                              causal=image_id < 0, q_offset=a)
+        for a, b, image_id in segments
+    ])
+    assert mx.array_equal(out, ref)
+
+
+def test_finished_row_cannot_see_next_block_with_tiny_scale():
+    # The first Q tile mixes text and image. Only the image sees block 2.
+    q = mx.zeros((128, 2, 128), mx.int8)
+    v = mx.zeros(q.shape, mx.float16)
+    v[64:] = 1
+    sk = mx.array([[1.0, 1.0], [1e-12, 1e-12]])
+    ends = segment_ends([(0, 3, -1), (3, 128, 0)])
+    out = sage_attention_q8_lhd(q, mx.ones((128, 2)), q, sk, v, row_ends=ends)
+    assert mx.all(out[:3] == 0)
+    assert mx.all(out[3:] == 0.5)
