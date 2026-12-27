@@ -10,7 +10,8 @@ MegaQwen uses Apple Silicon's int8 tensor cores for computation and fuses operat
 
 - **macOS 27:** Fixed Metal compilation for int8 GEMM, cross-attention and Sage attention. The macOS 26 code path keeps the original MPP operand types.
 - **Image editing:** Fixed how `edit()` packs reference images. Each token now contains all 64 channels at one spatial position. This fixes a layout error that could cause the model to ignore the reference or produce noise with multiple images.
-- **Simpler installation:** MLX now compiles the fused Q/K and KV-cache kernel at runtime. No separate C++ build or offline Metal compiler is required. Sage attention uses runtime KV lengths and a compact visibility mask for large multi-reference edits.
+- **Faster multi-image editing:** On a Mac with an Apple M5 Pro (48 GB), the Sage attention optimizations cut warm end-to-end latency by **21.1% (49.40 s → 38.96 s)** with identical output. The three inputs were 1024×1024, 3200×1120 (resized to 1728×608), and 1024×1024. Output: 1024×1024, 8 steps. Both versions used the same C++ extension, with 2 warmups and 2 timed runs each. [Raw timings](benchmarks/results/m5_pro_edit3x1024.json)
+- **Simpler installation:** MLX now compiles the fused Q/K and KV-cache kernel at runtime. No separate C++ build or offline Metal compiler is required. The extension-free version averaged **37.75 s** in a separate run of the same edit.
 
 Thanks to [@bharvey42](https://github.com/bharvey42) for reporting both issues in [#1](https://github.com/ZelinMa557/MegaQwen/issues/1) and sharing the `remove_addrspace_t` fix for macOS 27.
 

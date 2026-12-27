@@ -1,0 +1,24 @@
+{
+  "date": "2026-12-27",
+  "device": "Apple M5 Pro (48 GB)",
+  "macos": "27.0.1",
+  "mlx": "0.32.4",
+  "model": "ZelinMa557/Qwen-Imgae-2.1-Turbo-w8a8-mlx",
+  "input_wh": [[1024, 1024], [3200, 1120], [1024, 1024]],
+  "resized_wh": [[1024, 1024], [1728, 608], [1024, 1024]],
+  "output_wh": [1024, 1024],
+  "seed": 42,
+  "steps": 8,
+  "timing": "edit() through mx.eval and mx.synchronize, excluding model load and PNG encoding",
+  "order_per_comparison": ["AB warmup", "BA warmup", "AB timed", "BA timed"],
+  "sage_optimization": {
+    "A": {"path": "original Sage, C++ cache", "warmup_s": [42.2469, 49.4001], "times_s": [50.5583, 48.2339]},
+    "B": {"path": "optimized Sage, C++ cache", "warmup_s": [36.1962, 37.2429], "times_s": [39.3564, 38.5701]},
+    "max_abs_output_diff": 0
+  },
+  "cache_migration": {
+    "A": {"path": "optimized Sage, C++ cache", "warmup_s": [36.9155, 36.4862], "times_s": [36.6828, 37.2494]},
+    "B": {"path": "optimized Sage, MLX runtime Metal cache", "warmup_s": [36.1525, 36.7464], "times_s": [37.0305, 38.4684]},
+    "max_abs_output_diff": 0
+  }
+}
